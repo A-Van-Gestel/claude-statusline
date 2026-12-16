@@ -1,14 +1,14 @@
 # Claude Code status line
 
-Model, effort, context use, prompt-cache TTL and the 5h / 7d rate-limit windows —
+Model, effort, context use and tokens, prompt-cache TTL and the 5h / 7d rate-limit windows —
 each as a compact gauge with a reset countdown.
 
 ```
-Opus 5 (1M context) - high │ ctx ██░░░░░░░░  20% · cache  0h 43m │ 5h █░░░░░░░░░   6% ·  4h 45m │ 7d ███░░░░░░░  30% ·  2d 13h
+Opus 5.5 - medium │ ctx █████░░░░░  47% (472k / 1M) · cache  0h 43m │ 5h █░░░░░░░░░   6% ·  4h 45m │ 7d ███░░░░░░░  30% ·  2d 13h
 ```
 
 Zero dependencies, no subprocesses, no network. One `node` process per render
-(~40 ms, almost all of it interpreter startup) plus one small state file read.
+(~40 ms, almost all of it interpreter startup) plus a few small file reads.
 
 ## Install
 
@@ -61,12 +61,32 @@ version. Through `/mnt/c` a WSL render
 takes ~20 ms longer, and mode `0600` is not enforced there — the Windows
 profile's own permissions apply instead.
 
+## Settings
+
+Optional: `statusline-settings.json` next to the script's state file, in the
+config directory. It is read on every render, so a change shows without a
+restart. A missing or invalid file, or a value of the wrong type, means the
+defaults.
+
+```json
+{
+  "showContextTokens": true,
+  "debugLog": false
+}
+```
+
+| Key | Default | Effect |
+|---|---|---|
+| `showContextTokens` | `true` | the `(472k / 1M)` counts after the `ctx` percentage |
+| `debugLog` | `false` | `true` logs payloads to `statusline-debug.jsonl` in the config directory, an absolute path logs there; see [Investigating](#investigating) |
+
 ## What each field means
 
 | Field | Source | Notes |
 |---|---|---|
 | model + effort | `model.display_name`, `effort.level` | effort omitted on models without it |
 | `ctx` | `context_window.used_percentage` | `--%` before the first turn |
+| `(472k / 1M)` | `context_window.total_input_tokens`, auto-compact window | hidden when the terminal is too narrow |
 | `cache` | `prompt_cache.expires_at` / `.ttl` / `.requests` | absent until a turn is cached; trailing `↻` while the server keeps it warm |
 | `5h` / `7d` | `rate_limits.five_hour` / `.seven_day` | subscription windows |
 
@@ -81,6 +101,19 @@ change. Status symbols such as `↻` trail the cache countdown and take space
 only while they are on, so the line shifts once when one appears.
 
 ## Deliberate behaviours
+
+**The maximum is the auto-compact window, not the model's full context.** That
+is what `used_percentage` is measured against since 2.1.336, so the counts and
+the percentage agree. The payload does not carry it, so the script takes
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then the project and user `settings.json`
+(the model's `modelSettings` entry before `autoCompactWindow`), then the 400k
+default of 1M models, capped at `context_window_size`. With auto-compaction off
+it is the full context.
+
+The result is checked against `total_input_tokens` / `used_percentage`. When
+they disagree — `--autocompact`, managed settings, a resumed session running
+at 1M — the full context or the nearest 100k step that does agree is shown. A
+window that is none of these reads as the full context.
 
 **Unknown is not zero.** A window never measured reads `--%`; one *past its
 reset* reads `0%`, because a reset window genuinely starts empty. Same for
@@ -154,10 +187,11 @@ Point it at a scratch file, never the live one: it writes made-up readings.
 
 ## Investigating
 
-Set `STATUSLINE_DEBUG_LOG` to an absolute path (in `settings.json` → `env`) and
-every render appends `{ at, payload }` as one JSON line — the exact payload the
-CLI sent. It is read at startup like any `env` setting, so restart the session;
-unset it when done, as the file grows by a line per render.
+Set `debugLog` in `statusline-settings.json` and every render appends
+`{ at, payload }` as one JSON line — the exact payload the CLI sent. Turn it off
+when done, as the file grows by a line per render. `STATUSLINE_DEBUG_LOG` (an
+absolute path, in `settings.json` → `env`) does the same and takes precedence,
+but needs a session restart.
 
 To trace a payload field back to the code that builds it, search the CLI binary
 (`~/.local/share/claude/versions/<version>`) with
@@ -166,12 +200,9 @@ To trace a payload field back to the code that builds it, search the CLI binary
 
 ## A caveat worth knowing
 
-`prompt_cache` is **not** in Claude Code's documented status-line schema. It is
-real — verified in the CLI binary and in live payloads on 2.1.259 — but being
-undocumented it may change or disappear without notice. If it does, the cache
-segment simply stops rendering; nothing else is affected. The keepalive flag
-(`tengu_sequential_cloud`) is internal too; if it goes, the window falls back to
-60 minutes.
+The keepalive flag (`tengu_sequential_cloud`) is internal to Claude Code and may
+change or disappear without notice; if it goes, the window falls back to 60
+minutes.
 
 The keepalive countdown is an estimate in two places: typing without sending
 also extends the server's window but is invisible here (the segment then falls
@@ -179,7 +210,7 @@ back to the live expiry), and a resumed session's touches do not reach the
 payload, so its bridged countdown can read `COLD` while the server still keeps
 the cache warm.
 
-Field names for everything else come from the documented schema and are stable.
+Field names for everything else, `prompt_cache` included, come from the documented schema and are stable.
 
 ## Verified against
 

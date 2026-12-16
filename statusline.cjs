@@ -1,6 +1,6 @@
 /**
- * Claude Code status line: model and effort, context %, prompt-cache TTL,
- * and 5h / 7d rate-limit bars.
+ * Claude Code status line: model and effort, context % and tokens,
+ * prompt-cache TTL, and 5h / 7d rate-limit bars.
  * Zero dependencies, no subprocesses: runs identically on Linux, macOS and Windows.
  */
 'use strict';
@@ -17,6 +17,11 @@ const CACHE_KEEP = 24 * 3600;
 // means the server has stopped renewing the cache.
 const TOUCH_FRESH = 150;
 const KEEPALIVE_WINDOW_DEFAULT = 60;
+const AUTO_COMPACT_MIN = 100_000;
+// The window the CLI's "auto" setting uses on models with a native 1M context.
+const AUTO_COMPACT_DEFAULT = 400_000;
+// Columns the CLI keeps for its own spacing around the status line.
+const LINE_MARGIN = 4;
 const CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const GLOBAL_CONFIG = process.env.CLAUDE_CONFIG_DIR
   ? path.join(process.env.CLAUDE_CONFIG_DIR, '.claude.json')
@@ -27,6 +32,8 @@ const GLOBAL_CONFIG = process.env.CLAUDE_CONFIG_DIR
 const STATE_FILE = process.env.STATUSLINE_STATE_FILE && path.isAbsolute(process.env.STATUSLINE_STATE_FILE)
   ? process.env.STATUSLINE_STATE_FILE
   : path.join(CONFIG_DIR, '.statusline-state.json');
+const SETTINGS_FILE = path.join(CONFIG_DIR, 'statusline-settings.json');
+const DEBUG_LOG_DEFAULT = path.join(CONFIG_DIR, 'statusline-debug.jsonl');
 
 const DIM = '\x1b[2m';
 const RESET = '\x1b[0m';
@@ -255,6 +262,93 @@ function cacheTrailer(state, window) {
   return `${label}${colour}${countdown(target).padStart(7, ' ')}${RESET}${suffix}`;
 }
 
+/** The parsed object in [file], or {} when it is absent, unreadable or not an object. */
+function readSettings(file) {
+  try {
+    const settings = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    return settings && typeof settings === 'object' ? settings : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Compact token count: 850, 47k, 472k, 1M, 1.2M. */
+function tokens(count) {
+  if (count < 1000) return String(count);
+  // From 999.5k on, rounding to thousands would read "1000k".
+  if (count < 999_500) return `${Math.round(count / 1000)}k`;
+  return `${(count / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+}
+
+/** CLAUDE_CODE_AUTO_COMPACT_WINDOW in tokens, or null when unset or unusable. */
+function envWindow() {
+  const match = /^(\d+(?:\.\d+)?)([km]?)$/i.exec((process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || '').trim());
+  if (!match) return null;
+  const value = Number(match[1]) * { '': 1, k: 1e3, m: 1e6 }[match[2].toLowerCase()];
+  return value > 0 ? Math.max(AUTO_COMPACT_MIN, value) : null;
+}
+
+/** The auto-compact window set for this model, [size] when compaction is off, or null for "auto". */
+function configuredWindow(data, size) {
+  const isOn = (value) => /^(1|true|yes|on)$/i.test(value || '');
+  if (isOn(process.env.DISABLE_COMPACT) || isOn(process.env.DISABLE_AUTO_COMPACT)) return size;
+  const project = data.workspace && data.workspace.project_dir;
+  const files = [path.join(CONFIG_DIR, 'settings.json')];
+  if (typeof project === 'string') {
+    files.unshift(path.join(project, '.claude', 'settings.local.json'), path.join(project, '.claude', 'settings.json'));
+  }
+  const scopes = files.map(readSettings);
+  const enabled = scopes.map((scope) => scope.autoCompactEnabled).find((value) => typeof value === 'boolean');
+  if (enabled === false) return size;
+  const fromEnv = envWindow();
+  if (fromEnv) return fromEnv;
+
+  const model = String((data.model && data.model.id) || '').replace(/\[1m\]$/i, '');
+  for (const scope of scopes) {
+    const own = scope.modelSettings && scope.modelSettings[model];
+    const value = (own && own.autoCompactWindow) || scope.autoCompactWindow;
+    if (value === 'auto') return null;
+    if (typeof value === 'number' && value >= AUTO_COMPACT_MIN) return value;
+  }
+  return null;
+}
+
+/**
+ * The window used_percentage is measured against, which the payload leaves out:
+ * 1. the configured window, else the "auto" default;
+ * 2. the full context size;
+ * 3. the nearest 100k step, for a window only this session knows (--autocompact).
+ * The first that agrees with the reported percentage wins, else the full size.
+ */
+function contextWindow(data, context, used) {
+  const size = context.context_window_size;
+  const configured = configuredWindow(data, size) || (size >= 1e6 ? AUTO_COMPACT_DEFAULT : size);
+  const expected = Math.min(size, configured);
+  const total = context.total_input_tokens;
+  if (used === null || !(total > 0)) return expected;
+
+  // The percentage is a whole number, so it only pins the window to a range.
+  const low = used >= 100 ? 0 : total / ((used + 1) / 100);
+  const high = used > 1 ? total / ((used - 1) / 100) : Infinity;
+  const fits = (window) => window >= low && window <= high;
+  const step = Math.round(total / (Math.max(used, 1) / 100) / 1e5) * 1e5;
+  return [expected, size, step].find((window) => window > 0 && window <= size && fits(window)) || size;
+}
+
+/** Used and maximum tokens, the used count padded so the line holds its place. */
+function tokenTrailer(data, context, used) {
+  if (!(context.context_window_size > 0)) return '';
+  const known = used !== null && typeof context.total_input_tokens === 'number';
+  const count = known ? tokens(context.total_input_tokens) : '--';
+  return ` ${DIM}(${count.padStart(4, ' ')} / ${tokens(contextWindow(data, context, used))})${RESET}`;
+}
+
+/** Whether [line] fits the terminal; an unknown width counts as wide enough. */
+function fitsTerminal(line) {
+  const columns = Number(process.env.COLUMNS);
+  return !(columns > 0) || line.replace(/\x1b\[[0-9;]*m/g, '').length <= columns - LINE_MARGIN;
+}
+
 /**
  * Optional caveman-plugin badge: without the plugin its flag file is absent
  * and nothing renders. The flag must be a small regular file — a symlink could
@@ -304,7 +398,7 @@ function commit(sessionId, account, limits, ownCache) {
   if (JSON.stringify(state) !== JSON.stringify(before)) writeState(state);
 }
 
-function render(data) {
+function render(data, settings) {
   const name = (data.model && data.model.display_name) || 'Claude';
   const effortLevels = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
   const effort = data.effort && data.effort.level;
@@ -325,20 +419,33 @@ function render(data) {
   const limits = limitState.display;
   const context = data.context_window || {};
   const used = typeof context.used_percentage === 'number' ? context.used_percentage : null;
-  segments.push(bar('ctx', used, cacheTrailer(cacheState.display, keepaliveWindow(config))));
+  const cache = cacheTrailer(cacheState.display, keepaliveWindow(config));
+  segments.push(bar('ctx', used, cache));
   segments.push(bar('5h', limits.five_hour.used_percentage, resetTrailer(limits.five_hour.resets_at)));
   segments.push(bar('7d', limits.seven_day.used_percentage, resetTrailer(limits.seven_day.resets_at)));
 
   const badge = cavemanBadge();
   if (badge) segments.push(badge);
 
-  return segments.join(`  ${DIM}│${RESET}  `);
+  const join = (parts) => parts.join(`  ${DIM}│${RESET}  `);
+  const line = join(segments);
+  if (settings.showContextTokens === false) return line;
+  const detailed = join([segments[0], bar('ctx', used, tokenTrailer(data, context, used) + cache), ...segments.slice(2)]);
+  return fitsTerminal(detailed) ? detailed : line;
 }
 
-/** Appends the payload to an absolute STATUSLINE_DEBUG_LOG, for tracing what the CLI sends. */
-function debugLog(data) {
-  const file = process.env.STATUSLINE_DEBUG_LOG;
-  if (!file || !path.isAbsolute(file)) return;
+/** The debug log's absolute path, or null when off; STATUSLINE_DEBUG_LOG beats the settings file. */
+function debugLogFile(settings) {
+  const isPath = (value) => typeof value === 'string' && path.isAbsolute(value);
+  if (isPath(process.env.STATUSLINE_DEBUG_LOG)) return process.env.STATUSLINE_DEBUG_LOG;
+  if (settings.debugLog === true) return DEBUG_LOG_DEFAULT;
+  return isPath(settings.debugLog) ? settings.debugLog : null;
+}
+
+/** Appends the payload to the debug log, for tracing what the CLI sends. */
+function debugLog(data, settings) {
+  const file = debugLogFile(settings);
+  if (!file) return;
   try {
     fs.appendFileSync(file, `${JSON.stringify({ at: Date.now() / 1000, payload: data })}\n`, { mode: 0o600 });
   } catch {
@@ -356,6 +463,7 @@ process.stdin.on('end', () => {
   } catch {
     /* render what we can from an unparseable payload */
   }
-  debugLog(data);
-  process.stdout.write(render(data));
+  const settings = readSettings(SETTINGS_FILE);
+  debugLog(data, settings);
+  process.stdout.write(render(data, settings));
 });

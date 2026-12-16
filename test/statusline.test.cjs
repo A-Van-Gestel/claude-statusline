@@ -21,10 +21,13 @@ let dir;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'statusline-test-')); });
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
-/** The child's env: never the caller's state-file or log override, which may point at a live file. */
+const CALLER_ENV = ['STATUSLINE_STATE_FILE', 'STATUSLINE_DEBUG_LOG', 'COLUMNS',
+  'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT'];
+
+/** The child's env, without any caller variable that changes the output or points at a live file. */
 function testEnv(extra) {
   const env = { ...process.env, CLAUDE_CONFIG_DIR: dir, ...extra };
-  for (const key of ['STATUSLINE_STATE_FILE', 'STATUSLINE_DEBUG_LOG']) {
+  for (const key of CALLER_ENV) {
     if (!extra || !(key in extra)) delete env[key];
   }
   return env;
@@ -82,6 +85,33 @@ function configDir(name, account) {
 /** A 5m-tier reading whose expiry was last renewed at [renewedAt]. */
 function fiveMinute(renewedAt, requests) {
   return { caching_observed: true, warm: true, ttl: '5m', expires_at: renewedAt + 300, requests };
+}
+
+function writeJson(name, value) {
+  const file = path.join(dir, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+}
+
+/** Renders a context reading and returns the text between the ctx percentage and the next separator. */
+function context(total, pct, { size = 1_000_000, env = {}, model = 'claude-opus-5-5' } = {}) {
+  const result = spawnSync(process.execPath, ['--require', CLOCK, SCRIPT], {
+    input: JSON.stringify({
+      session_id: 's1',
+      model: { id: model, display_name: 'Opus 5.5' },
+      workspace: { project_dir: path.join(dir, 'project') },
+      context_window: { total_input_tokens: total, context_window_size: size, used_percentage: pct },
+    }),
+    env: testEnv({ STATUSLINE_TEST_NOW: String(T0), ...env }),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.replace(/\x1b\[[0-9;]*m/g, '').match(/ctx \S+ +\S+%(.*?) +│/)[1].trim();
+}
+
+/** Saves [window] for Opus 5.5, as /autocompact does. */
+function saveWindow(window, file = 'settings.json') {
+  writeJson(file, { modelSettings: { 'claude-opus-5-5': { autoCompactWindow: window } } });
 }
 
 function setWindow(minutes) {
@@ -233,4 +263,103 @@ test('a debug log gets one line per payload, and only at an absolute path', () =
 test('a corrupt state file is replaced on the next write', () => {
   fs.writeFileSync(path.join(dir, '.statusline-state.json'), '{not json');
   assert.deepEqual(fiveHour('s1', 40), { shown: '40', stored: 40 });
+});
+
+test('token counts are compact, padded and never read 1000k', () => {
+  saveWindow(1_000_000);
+  assert.equal(context(472_300, 47), '(472k / 1M)');
+  assert.equal(context(47_000, 5), '( 47k / 1M)');
+  assert.equal(context(850, 0), '( 850 / 1M)');
+  assert.equal(context(999_499, 100), '(999k / 1M)');
+  assert.equal(context(999_500, 100), '(  1M / 1M)');
+  assert.equal(context(1_240_000, 62, { size: 2_000_000, env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '2M' } }), '(1.2M / 2M)');
+});
+
+test('an unmeasured context shows the window without a count', () => {
+  saveWindow(500_000);
+  assert.equal(context(0, null), '(  -- / 500k)');
+});
+
+test('a payload without a window size shows no counts', () => {
+  assert.equal(context(1000, 10, { size: null }), '');
+});
+
+test('the maximum is the window saved for the model, else the one for every model', () => {
+  writeJson('settings.json', { autoCompactWindow: 300_000, modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 500_000 } } });
+  assert.equal(context(235_000, 47), '(235k / 500k)');
+  assert.equal(context(235_000, 47, { model: 'claude-opus-5-5[1m]' }), '(235k / 500k)');
+  assert.equal(context(141_000, 47, { model: 'claude-sonnet-5-5' }), '(141k / 300k)');
+});
+
+test('project settings beat user settings, and the env variable beats both', () => {
+  saveWindow(1_000_000);
+  saveWindow(500_000, 'project/.claude/settings.json');
+  assert.equal(context(0, null), '(  -- / 500k)');
+  saveWindow(600_000, 'project/.claude/settings.local.json');
+  assert.equal(context(0, null), '(  -- / 600k)');
+  assert.equal(context(0, null, { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200k' } }), '(  -- / 200k)');
+  assert.equal(context(0, null, { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: 'lots' } }), '(  -- / 600k)');
+});
+
+test('without a saved window a 1M model uses the 400k default', () => {
+  assert.equal(context(188_000, 47), '(188k / 400k)');
+  saveWindow('auto');
+  assert.equal(context(188_000, 47), '(188k / 400k)');
+});
+
+test('the maximum never exceeds the context size', () => {
+  saveWindow(1_000_000);
+  assert.equal(context(94_000, 47, { size: 200_000 }), '( 94k / 200k)');
+});
+
+test('with auto-compaction off the maximum is the context size', () => {
+  writeJson('settings.json', { autoCompactEnabled: false, autoCompactWindow: 500_000 });
+  assert.equal(context(0, null), '(  -- / 1M)');
+  saveWindow(500_000);
+  assert.equal(context(0, null, { env: { DISABLE_AUTO_COMPACT: '1' } }), '(  -- / 1M)');
+});
+
+test('a percentage that contradicts the saved window wins', () => {
+  // A resumed session on "auto" runs at 1M; --autocompact 500k overrides a saved 1M.
+  assert.equal(context(450_000, 45), '(450k / 1M)');
+  saveWindow(1_000_000);
+  assert.equal(context(235_000, 47), '(235k / 500k)');
+});
+
+test('a context past its window keeps that window', () => {
+  saveWindow(400_000);
+  assert.equal(context(430_000, 100), '(430k / 400k)');
+  assert.equal(context(430_000, 108), '(430k / 400k)');
+});
+
+test('the settings file can hide the counts, and a broken one keeps the defaults', () => {
+  saveWindow(1_000_000);
+  writeJson('statusline-settings.json', { showContextTokens: false });
+  assert.equal(context(472_000, 47), '');
+  for (const broken of ['{not json', 'null', '{"showContextTokens":"no"}']) {
+    writeJson('statusline-settings.json', broken);
+    assert.equal(context(472_000, 47), '(472k / 1M)');
+  }
+});
+
+test('the counts give way when the terminal is too narrow', () => {
+  saveWindow(1_000_000);
+  assert.equal(context(472_000, 47, { env: { COLUMNS: '200' } }), '(472k / 1M)');
+  assert.equal(context(472_000, 47, { env: { COLUMNS: '80' } }), '');
+});
+
+test('the settings file turns the debug log on, and the env variable redirects it', () => {
+  const lines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').length : 0);
+  const standard = path.join(dir, 'statusline-debug.jsonl');
+  const custom = path.join(dir, 'custom.jsonl');
+  const fromEnv = path.join(dir, 'env.jsonl');
+  writeJson('statusline-settings.json', { debugLog: false });
+  fiveHour('s1', 40);
+  assert.equal(lines(standard), 0);
+  writeJson('statusline-settings.json', { debugLog: true });
+  fiveHour('s1', 40);
+  fiveHour('s1', 40, { env: { STATUSLINE_DEBUG_LOG: fromEnv } });
+  writeJson('statusline-settings.json', { debugLog: custom });
+  fiveHour('s1', 40);
+  assert.deepEqual([standard, custom, fromEnv].map(lines), [1, 1, 1]);
 });
